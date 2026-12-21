@@ -49,7 +49,7 @@ import okhttp3.Response;
 public class SoloArmyBingoPlugin extends Plugin
 {
     private static final String API = "https://soloarmy.info/api/v1/runelite";
-    private static final String PLUGIN_VERSION = "1.0.0";
+    private static final String PLUGIN_VERSION = "2.0.0";
     // Gold ring item ID; avoids the deprecated net.runelite.api.ItemID constants class.
     private static final int GOLD_RING_ITEM_ID = 1635;
     private static final MediaType JSON = MediaType.get("application/json; charset=utf-8");
