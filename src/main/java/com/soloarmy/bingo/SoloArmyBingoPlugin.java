@@ -73,6 +73,8 @@ public class SoloArmyBingoPlugin extends Plugin
     private SoloArmyBingoPanel panel;
     private NavigationButton navigationButton;
     private final AtomicBoolean stateRequestInFlight = new AtomicBoolean();
+    private final AtomicBoolean manualRefreshPending = new AtomicBoolean();
+    private final ManifestRefreshTracker manifestRefresh = new ManifestRefreshTracker();
     private final AtomicReference<Call> stateCall = new AtomicReference<>();
     private volatile boolean running;
     private final AtomicLong sessionGeneration = new AtomicLong();
@@ -103,7 +105,7 @@ public class SoloArmyBingoPlugin extends Plugin
         linkFailureCount = 0;
         sessionGeneration.incrementAndGet();
         loginRefreshCompleted = false;
-        panel = new SoloArmyBingoPanel(this::fetchState, itemManager, this::notifyGame);
+        panel = new SoloArmyBingoPanel(this::refreshFromWebsite, itemManager, this::notifyGame);
         BufferedImage icon;
         try (java.io.InputStream stream = SoloArmyBingoPlugin.class.getResourceAsStream("solo-army-icon.png"))
         {
@@ -189,6 +191,59 @@ public class SoloArmyBingoPlugin extends Plugin
         fetchState();
     }
 
+    private void refreshFromWebsite()
+    {
+        // The Swing button must not read the local RuneScape player directly.
+        final long generation = sessionGeneration.get();
+        clientThread.invokeLater(() -> {
+            if (generation != sessionGeneration.get() || !running) return;
+            if (!config.enabled() || client.getGameState() != GameState.LOGGED_IN)
+            {
+                fetchState(); // retains the existing login/tracking status message
+                return;
+            }
+            manualRefreshPending.set(true);
+            runPendingManualRefresh();
+        });
+    }
+
+    /** Client-thread only. Wait for older requests then refresh BOTH endpoints. */
+    private void runPendingManualRefresh()
+    {
+        if (!running || !config.enabled() || client.getGameState() != GameState.LOGGED_IN)
+        {
+            manualRefreshPending.set(false);
+            return;
+        }
+        if (!manualRefreshPending.get()) return;
+        if (client.getLocalPlayer() == null || client.getLocalPlayer().getName() == null
+            || client.getLocalPlayer().getName().trim().isEmpty())
+        {
+            manualRefreshPending.set(false);
+            if (panel != null) panel.showStatus("Waiting for player · try refresh again");
+            return;
+        }
+        if (!RequestSafety.consumeManualRefresh(manualRefreshPending, stateRequestInFlight.get(),
+            manifestRequestInFlight.get(), linkRequestInFlight.get())) return;
+        // Reuse the normal login path (including link/backoff if the token is
+        // missing). With a linked device this fetches the manifest and state.
+        refreshForLoggedInPlayer();
+    }
+
+    private void resumeManualRefresh()
+    {
+        if (!manualRefreshPending.get()) return;
+        final long generation = sessionGeneration.get();
+        clientThread.invokeLater(() -> {
+            if (generation == sessionGeneration.get()) runPendingManualRefresh();
+        });
+    }
+
+    private void finishState(Call call)
+    {
+        if (RequestSafety.finishOwned(stateCall, stateRequestInFlight, call)) resumeManualRefresh();
+    }
+
     private void fetchState()
     {
         if (!running || !config.enabled() || client.getGameState() != GameState.LOGGED_IN)
@@ -211,7 +266,7 @@ public class SoloArmyBingoPlugin extends Plugin
         {
             @Override public void onFailure(Call call, IOException e)
             {
-                RequestSafety.finishOwned(stateCall, stateRequestInFlight, call);
+                finishState(call);
                 if (validStateResponse(generation, credential) && panel != null) panel.showStatus("Offline · showing last synced state");
             }
 
@@ -230,7 +285,19 @@ public class SoloArmyBingoPlugin extends Plugin
                         return;
                     }
                     JsonObject data = gson.fromJson(r.body().charStream(), JsonObject.class);
-                    if (data != null && panel != null) panel.showState(data);
+                    if (data != null)
+                    {
+                        final Set<String> eligibility = ManifestRefreshTracker.fingerprint(data);
+                        if (eligibility != null)
+                        {
+                            clientThread.invokeLater(() -> {
+                                if (!validStateResponse(generation, credential)) return;
+                                manifestRefresh.observe(eligibility);
+                                runPendingAutomaticManifestRefresh();
+                            });
+                        }
+                        if (panel != null) panel.showState(data);
+                    }
                 }
                 catch (RuntimeException ex)
                 {
@@ -238,7 +305,7 @@ public class SoloArmyBingoPlugin extends Plugin
                 }
                 finally
                 {
-                    RequestSafety.finishOwned(stateCall, stateRequestInFlight, call);
+                    finishState(call);
                 }
             }
         });
@@ -398,10 +465,24 @@ public class SoloArmyBingoPlugin extends Plugin
         });
     }
 
+    /** Client-thread only: a changed state needs a manifest, not another state poll. */
+    private void runPendingAutomaticManifestRefresh()
+    {
+        if (!manifestRefresh.hasPending() || manualRefreshPending.get() || !running
+            || !config.enabled() || client.getGameState() != GameState.LOGGED_IN
+            || linkRequestInFlight.get() || manifestRequestInFlight.get()) return;
+        String credential = token();
+        if (credential == null || client.getLocalPlayer() == null) return;
+        String rsn = client.getLocalPlayer().getName();
+        if (rsn == null || rsn.trim().isEmpty()) return;
+        fetchManifest(credential, rsn, true);
+    }
+
     private void fetchManifest(String credential, String rsn, boolean relinkOnUnauthorized)
     {
         if (!running || !config.enabled() || !RequestSafety.begin(manifestRequestInFlight)) return;
         final long generation = sessionGeneration.get();
+        final boolean changeRequested = manifestRefresh.beginRequest();
         Request request = authenticated(API + "/bingo/manifest", credential).get().build();
         Call manifestRequest = http.newCall(request);
         manifestCall.set(manifestRequest);
@@ -409,12 +490,13 @@ public class SoloArmyBingoPlugin extends Plugin
         {
             @Override public void onFailure(Call call, IOException e)
             {
-                finishManifest(call);
+                finishManifest(call, generation, credential, changeRequested, false);
                 // Keep the last known manifest during temporary network failures.
             }
 
             @Override public void onResponse(Call call, Response response) throws IOException
             {
+                boolean updated = false;
                 try (Response r = response)
                 {
                     if (!validSession(generation) || !credential.equals(token())) return;
@@ -435,6 +517,7 @@ public class SoloArmyBingoPlugin extends Plugin
                     ids.forEach(value -> next.add(value.getAsInt()));
                     if (!validSession(generation) || !credential.equals(token())) return;
                     trackedItemIds = Collections.unmodifiableSet(next);
+                    updated = true;
                     if (!connectedMessageShown)
                     {
                         connectedMessageShown = true;
@@ -447,7 +530,7 @@ public class SoloArmyBingoPlugin extends Plugin
                 }
                 finally
                 {
-                    finishManifest(call);
+                    finishManifest(call, generation, credential, changeRequested, updated);
                 }
             }
         });
@@ -470,18 +553,32 @@ public class SoloArmyBingoPlugin extends Plugin
         if (RequestSafety.finishOwned(linkCall, linkRequestInFlight, call))
         {
             linking = false;
+            resumeManualRefresh();
         }
     }
 
-    private void finishManifest(Call call)
+    private void finishManifest(Call call, long generation, String credential,
+        boolean changeRequested, boolean updated)
     {
-        RequestSafety.finishOwned(manifestCall, manifestRequestInFlight, call);
+        if (!RequestSafety.finishOwned(manifestCall, manifestRequestInFlight, call)) return;
+        clientThread.invokeLater(() -> {
+            if (generation != sessionGeneration.get()) return;
+            if (validStateResponse(generation, credential) && !updated)
+                manifestRefresh.requestFailed(changeRequested);
+            // Prefer a pending manual refresh; its manifest can satisfy the
+            // automatic request too. A newer change observed DURING the request
+            // must not be lost. Failures alone retry on the next valid state.
+            runPendingManualRefresh();
+            if (validStateResponse(generation, credential)) runPendingAutomaticManifestRefresh();
+        });
     }
 
     private void cancelSessionRequests()
     {
         // Release ownership immediately: OkHttp cancellation callbacks may arrive later.
         // A stale callback must never release a guard belonging to a newer request.
+        manualRefreshPending.set(false);
+        manifestRefresh.reset();
         cancelOwned(stateCall, stateRequestInFlight);
         cancelOwned(manifestCall, manifestRequestInFlight);
         cancelOwned(linkCall, linkRequestInFlight);

@@ -18,6 +18,14 @@ final class RequestSafety
         return inFlight.compareAndSet(false, true);
     }
 
+    /** Coalesce manual clicks until all old sync/link requests have completed. */
+    static boolean consumeManualRefresh(AtomicBoolean pending, boolean stateInFlight,
+        boolean manifestInFlight, boolean linkInFlight)
+    {
+        return !stateInFlight && !manifestInFlight && !linkInFlight
+            && pending.compareAndSet(true, false);
+    }
+
     /** Only the callback owning the current request may release its in-flight guard. */
     static <T> boolean finishOwned(AtomicReference<T> reference, AtomicBoolean guard, T request)
     {
