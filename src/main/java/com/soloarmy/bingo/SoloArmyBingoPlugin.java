@@ -1,31 +1,32 @@
 package com.soloarmy.bingo;
 
 import com.google.gson.Gson;
-import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import com.google.inject.Provides;
 import java.io.IOException;
 import java.awt.image.BufferedImage;
-import javax.swing.SwingUtilities;
 import net.runelite.client.ui.ClientToolbar;
 import net.runelite.client.ui.NavigationButton;
 import net.runelite.client.game.ItemManager;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
-import java.util.Collections;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.HashSet;
 import java.util.Set;
 import java.util.UUID;
 import javax.inject.Inject;
 import net.runelite.api.ChatMessageType;
 import net.runelite.api.Client;
 import net.runelite.api.GameState;
+import net.runelite.api.events.ActorDeath;
+import net.runelite.api.events.ChatMessage;
 import net.runelite.api.events.GameStateChanged;
+import net.runelite.api.events.GameTick;
+import net.runelite.api.events.ItemContainerChanged;
 import net.runelite.client.config.ConfigManager;
 import net.runelite.client.eventbus.Subscribe;
+import net.runelite.client.events.ConfigChanged;
 import net.runelite.client.game.ItemStack;
 import net.runelite.client.game.ItemVariationMapping;
 import net.runelite.client.plugins.Plugin;
@@ -75,11 +76,12 @@ public class SoloArmyBingoPlugin extends Plugin
     private final AtomicBoolean stateRequestInFlight = new AtomicBoolean();
     private final AtomicBoolean manualRefreshPending = new AtomicBoolean();
     private final ManifestRefreshTracker manifestRefresh = new ManifestRefreshTracker();
+    private final RewardTiming rewardTiming = new RewardTiming();
     private final AtomicReference<Call> stateCall = new AtomicReference<>();
     private volatile boolean running;
     private final AtomicLong sessionGeneration = new AtomicLong();
 
-    private volatile Set<Integer> trackedItemIds = Collections.emptySet();
+    private volatile TrackingManifest trackingManifest = TrackingManifest.EMPTY;
     private final AtomicBoolean linkRequestInFlight = new AtomicBoolean();
     private final AtomicBoolean manifestRequestInFlight = new AtomicBoolean();
     private final AtomicReference<Call> linkCall = new AtomicReference<>();
@@ -100,6 +102,8 @@ public class SoloArmyBingoPlugin extends Plugin
     @Override
     protected void startUp()
     {
+        rewardTiming.reset();
+        trackingManifest = TrackingManifest.EMPTY;
         running = true;
         nextLinkAttemptAtMillis = 0;
         linkFailureCount = 0;
@@ -137,12 +141,13 @@ public class SoloArmyBingoPlugin extends Plugin
     protected void shutDown()
     {
         running = false;
+        rewardTiming.reset();
         sessionGeneration.incrementAndGet();
         cancelSessionRequests();
         if (navigationButton != null) clientToolbar.removeNavigation(navigationButton);
         if (panel != null) panel.dispose();
         panel = null;
-        trackedItemIds = Collections.emptySet();
+        trackingManifest = TrackingManifest.EMPTY;
         linking = false;
         connectedMessageShown = false;
         loginRefreshCompleted = false;
@@ -151,6 +156,11 @@ public class SoloArmyBingoPlugin extends Plugin
     @Subscribe
     public void onGameStateChanged(GameStateChanged event)
     {
+        GameState state = event.getGameState();
+        if (state == GameState.LOGIN_SCREEN || state == GameState.HOPPING || state == GameState.CONNECTION_LOST)
+        {
+            rewardTiming.reset();
+        }
         if (event.getGameState() == GameState.LOGGED_IN && config.enabled() && !loginRefreshCompleted)
         {
             refreshWhenPlayerReady();
@@ -160,7 +170,7 @@ public class SoloArmyBingoPlugin extends Plugin
             sessionGeneration.incrementAndGet();
             cancelSessionRequests();
             if (panel != null) panel.resetSession();
-            trackedItemIds = Collections.emptySet();
+            trackingManifest = TrackingManifest.EMPTY;
             loginRefreshCompleted = false;
             connectedMessageShown = false;
         }
@@ -320,35 +330,115 @@ public class SoloArmyBingoPlugin extends Plugin
     @Subscribe
     public void onLootReceived(LootReceived event)
     {
-        if (!config.enabled() || trackedItemIds.isEmpty() || client.getLocalPlayer() == null)
+        if (!running || !config.enabled() || client.getLocalPlayer() == null) return;
+
+        final Instant receivedAt = Instant.now();
+        final RewardTiming.Source source = RewardTiming.Source.fromName(event.getName());
+        RewardTiming.Reward reward = null;
+        if (source != null)
         {
-            return;
+            // Consume the event even with an empty manifest, or a later unrelated
+            // reward could inherit the previous raid's completion timestamp.
+            try
+            {
+                if ("EVENT".equals(String.valueOf(event.getType()))
+                    && RewardTimingEvents.observeSession(client, rewardTiming, receivedAt))
+                {
+                    Object metadata = event.getMetadata();
+                    reward = rewardTiming.reward(source, RewardTimingEvents.instance(client),
+                        RewardTimingEvents.region(client), client.getTickCount(), receivedAt,
+                        RewardTimingEvents.items(event), metadata instanceof Integer ? (Integer) metadata : null);
+                    if (reward.duplicate) return;
+                }
+                else
+                {
+                    rewardTiming.reset();
+                }
+            }
+            catch (RuntimeException ex)
+            {
+                // An unavailable scene or malformed event must not invent timing
+                // or stop an otherwise valid loot submission. The server reviews it.
+                rewardTiming.reset();
+            }
         }
 
         final String rsn = client.getLocalPlayer().getName();
         final String token = token();
-        if (rsn == null || rsn.trim().isEmpty() || token == null)
-        {
-            return;
-        }
+        final TrackingManifest manifest = trackingManifest;
+        final Set<Integer> trackedItemIds = manifest.itemIds;
+        if (rsn == null || rsn.trim().isEmpty() || token == null || trackedItemIds.isEmpty()) return;
 
+        boolean timingUnavailable = false;
         for (ItemStack stack : event.getItems())
         {
             int rawId = stack.getId();
             int baseId = ItemVariationMapping.map(rawId);
             int itemId = trackedItemIds.contains(rawId) ? rawId : baseId;
-            if (!trackedItemIds.contains(itemId))
+            if (!trackedItemIds.contains(itemId)) continue;
+            if (itemId == GOLD_RING_ITEM_ID && (event.getName() == null || !DT2_BOSSES.contains(event.getName()))) continue;
+
+            // Do not change ordinary submissions, or send extra requests. Until
+            // the server opts in, sensitive rewards require manual submission.
+            if (!manifest.permits(source))
             {
+                timingUnavailable = true;
                 continue;
             }
-
-            if (itemId == GOLD_RING_ITEM_ID && (event.getName() == null || !DT2_BOSSES.contains(event.getName())))
-            {
-                continue;
-            }
-
-            submitDrop(token, itemId, Math.max(1, stack.getQuantity()), event.getName(), String.valueOf(event.getType()));
+            RewardTiming.Evidence evidence = source == null ? null
+                : reward == null ? RewardTiming.Evidence.unknown(source, "unknown") : reward.forItem(rawId);
+            submitDrop(token, itemId, Math.max(1, stack.getQuantity()), event.getName(),
+                String.valueOf(event.getType()), receivedAt, rsn, evidence);
         }
+        if (timingUnavailable)
+            notifyGame("Solo Army Bingo: raid/Doom timing is not supported by the server yet; submit this reward manually.");
+    }
+
+    @Subscribe
+    public void onConfigChanged(ConfigChanged event)
+    {
+        if (SoloArmyBingoConfig.GROUP.equals(event.getGroup()) && "enabled".equals(event.getKey()))
+        {
+            rewardTiming.reset();
+        }
+    }
+
+    @Subscribe
+    public void onGameTick(GameTick event)
+    {
+        // O(1), no scene scan, no network. Expire records and notice exits from
+        // the Doom instance even if no more reward events are received.
+        if (running && config.enabled()) RewardTimingEvents.observeSession(client, rewardTiming, Instant.now());
+    }
+
+    @Subscribe
+    public void onChatMessage(ChatMessage event)
+    {
+        if (!running || !config.enabled()) return;
+        RewardTiming.Source source = RewardTimingEvents.completionSource(event.getType(), event.getMessage());
+        if (source == null) return;
+        Instant now = Instant.now();
+        if (RewardTimingEvents.observeSession(client, rewardTiming, now))
+            rewardTiming.completion(source, RewardTimingEvents.instance(client), RewardTimingEvents.region(client),
+                client.getTickCount(), now);
+    }
+
+    @Subscribe
+    public void onItemContainerChanged(ItemContainerChanged event)
+    {
+        if (!running || !config.enabled() || !RewardTimingEvents.isDoomDuringContainer(event.getContainerId())
+            || event.getItemContainer() == null) return;
+        Instant now = Instant.now();
+        if (RewardTimingEvents.observeSession(client, rewardTiming, now))
+            rewardTiming.doomSnapshot(RewardTimingEvents.displayedDoomLevel(client),
+                RewardTimingEvents.items(event.getItemContainer().getItems()), RewardTimingEvents.instance(client), now);
+    }
+
+    @Subscribe
+    public void onActorDeath(ActorDeath event)
+    {
+        if (running && config.enabled() && event.getActor() != null && event.getActor() == client.getLocalPlayer())
+            rewardTiming.doomDeath();
     }
 
     private void refreshWhenPlayerReady()
@@ -503,7 +593,7 @@ public class SoloArmyBingoPlugin extends Plugin
                     if (r.code() == 401 && relinkOnUnauthorized)
                     {
                         configManager.unsetConfiguration(SoloArmyBingoConfig.GROUP, TOKEN_KEY);
-                        trackedItemIds = Collections.emptySet();
+                        trackingManifest = TrackingManifest.EMPTY;
                         clientThread.invokeLater(() -> {
                             if (validSession(generation)) link(rsn);
                         });
@@ -511,17 +601,14 @@ public class SoloArmyBingoPlugin extends Plugin
                     }
                     if (!r.isSuccessful()) return;
                     JsonObject json = gson.fromJson(r.body().charStream(), JsonObject.class);
-                    JsonArray ids = json == null ? null : json.getAsJsonArray("tracked_item_ids");
-                    if (ids == null) return;
-                    Set<Integer> next = new HashSet<>();
-                    ids.forEach(value -> next.add(value.getAsInt()));
-                    if (!validSession(generation) || !credential.equals(token())) return;
-                    trackedItemIds = Collections.unmodifiableSet(next);
+                    TrackingManifest next = TrackingManifest.fromJson(json);
+                    if (next == null || !validSession(generation) || !credential.equals(token())) return;
+                    trackingManifest = next;
                     updated = true;
                     if (!connectedMessageShown)
                     {
                         connectedMessageShown = true;
-                        notifyGame("Solo Army Bingo: connected; tracking " + next.size() + " active Bingo item IDs.");
+                        notifyGame("Solo Army Bingo: connected; tracking " + next.itemIds.size() + " active Bingo item IDs.");
                     }
                 }
                 catch (RuntimeException ex)
@@ -592,7 +679,8 @@ public class SoloArmyBingoPlugin extends Plugin
         if (pending != null) pending.cancel();
     }
 
-    private void submitDrop(String token, int itemId, int quantity, String sourceName, String sourceType)
+    private void submitDrop(String token, int itemId, int quantity, String sourceName, String sourceType,
+        Instant receivedAt, String rsn, RewardTiming.Evidence evidence)
     {
         final long generation = sessionGeneration.get();
         JsonObject body = new JsonObject();
@@ -601,7 +689,13 @@ public class SoloArmyBingoPlugin extends Plugin
         body.addProperty("quantity", quantity);
         if (sourceName != null) body.addProperty("source_name", sourceName);
         if (sourceType != null) body.addProperty("source_type", sourceType);
-        body.addProperty("occurred_at", Instant.now().toString());
+        body.addProperty("occurred_at", receivedAt.toString());
+        if (evidence != null)
+        {
+            // The server must match this name against the authenticated device
+            // owner, rather than allowing a switched account to inherit points.
+            RewardTiming.addToDrop(body, rsn, evidence);
+        }
         Request request = authenticated(API + "/bingo/drop", token).post(RequestBody.create(JSON, gson.toJson(body))).build();
         http.newCall(request).enqueue(new Callback()
         {
@@ -617,7 +711,7 @@ public class SoloArmyBingoPlugin extends Plugin
                     {
                         if (!validStateResponse(generation, token)) return;
                         configManager.unsetConfiguration(SoloArmyBingoConfig.GROUP, TOKEN_KEY);
-                        trackedItemIds = Collections.emptySet();
+                        trackingManifest = TrackingManifest.EMPTY;
                         return;
                     }
                     if (!r.isSuccessful()) return;
