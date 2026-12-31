@@ -8,7 +8,6 @@ import net.runelite.client.config.ConfigItem;
 public interface SoloArmyBingoConfig extends Config
 {
     String GROUP = "soloarmybingo";
-    String REWARD_DIAGNOSTICS_KEY = "rewardDiagnostics";
 
     @ConfigItem(
         keyName = "enabled",
@@ -17,17 +16,6 @@ public interface SoloArmyBingoConfig extends Config
         warning = "This feature submits your IP address to a 3rd-party server not controlled or verified by RuneLite developers"
     )
     default boolean enabled()
-    {
-        return false;
-    }
-
-    @ConfigItem(
-        keyName = REWARD_DIAGNOSTICS_KEY,
-        name = "Development: reward diagnostics",
-        description = "Temporary local DEBUG logs for raid and Doom reward timing tests. Records matching activity signals, item IDs, quantities and instance/region context. Does not send diagnostic data to soloarmy.info. Use the developer client with --debug.",
-        position = 1
-    )
-    default boolean rewardDiagnostics()
     {
         return false;
     }

@@ -25,10 +25,6 @@ import net.runelite.api.events.ChatMessage;
 import net.runelite.api.events.GameStateChanged;
 import net.runelite.api.events.GameTick;
 import net.runelite.api.events.ItemContainerChanged;
-import net.runelite.api.events.MenuOptionClicked;
-import net.runelite.api.events.NpcDespawned;
-import net.runelite.api.events.ScriptPreFired;
-import net.runelite.api.events.WidgetLoaded;
 import net.runelite.client.config.ConfigManager;
 import net.runelite.client.eventbus.Subscribe;
 import net.runelite.client.events.ConfigChanged;
@@ -83,7 +79,6 @@ public class SoloArmyBingoPlugin extends Plugin
     private final AtomicBoolean manualRefreshPending = new AtomicBoolean();
     private final ManifestRefreshTracker manifestRefresh = new ManifestRefreshTracker();
     private final RewardTiming rewardTiming = new RewardTiming();
-    private final RewardDiagnostics rewardDiagnostics = new RewardDiagnostics();
     private final AtomicReference<Call> stateCall = new AtomicReference<>();
     private volatile boolean running;
     private final AtomicLong sessionGeneration = new AtomicLong();
@@ -111,9 +106,7 @@ public class SoloArmyBingoPlugin extends Plugin
     {
         rewardTiming.reset();
         trackingManifest = TrackingManifest.EMPTY;
-        rewardDiagnostics.reset();
         running = true;
-        diagnostic(rewardDiagnostics::logEnabled);
         nextLinkAttemptAtMillis = 0;
         linkFailureCount = 0;
         sessionGeneration.incrementAndGet();
@@ -151,7 +144,6 @@ public class SoloArmyBingoPlugin extends Plugin
     {
         running = false;
         rewardTiming.reset();
-        rewardDiagnostics.reset();
         sessionGeneration.incrementAndGet();
         cancelSessionRequests();
         if (navigationButton != null) clientToolbar.removeNavigation(navigationButton);
@@ -171,7 +163,6 @@ public class SoloArmyBingoPlugin extends Plugin
         {
             rewardTiming.reset();
         }
-        diagnostic(() -> rewardDiagnostics.onGameStateChanged(client, event));
         if (event.getGameState() == GameState.LOGGED_IN && config.enabled() && !loginRefreshCompleted)
         {
             refreshWhenPlayerReady();
@@ -341,9 +332,6 @@ public class SoloArmyBingoPlugin extends Plugin
     @Subscribe
     public void onLootReceived(LootReceived event)
     {
-        // Observe before the Bingo manifest filter so ordinary raid rewards can
-        // be used in diagnostics even with automatic Bingo tracking turned off.
-        diagnostic(() -> rewardDiagnostics.onLootReceived(client, event));
         if (!running || !config.enabled() || client.getLocalPlayer() == null) return;
 
         final Instant receivedAt = Instant.now();
@@ -415,12 +403,6 @@ public class SoloArmyBingoPlugin extends Plugin
         {
             rewardTiming.reset();
         }
-        if (SoloArmyBingoConfig.GROUP.equals(event.getGroup())
-            && SoloArmyBingoConfig.REWARD_DIAGNOSTICS_KEY.equals(event.getKey()))
-        {
-            rewardDiagnostics.reset();
-            diagnostic(rewardDiagnostics::logEnabled);
-        }
     }
 
     @Subscribe
@@ -434,7 +416,6 @@ public class SoloArmyBingoPlugin extends Plugin
     @Subscribe
     public void onChatMessage(ChatMessage event)
     {
-        diagnostic(() -> rewardDiagnostics.onChatMessage(client, event));
         if (!running || !config.enabled()) return;
         RewardTiming.Source source = RewardTimingEvents.completionSource(event.getType(), event.getMessage());
         if (source == null) return;
@@ -447,7 +428,6 @@ public class SoloArmyBingoPlugin extends Plugin
     @Subscribe
     public void onItemContainerChanged(ItemContainerChanged event)
     {
-        diagnostic(() -> rewardDiagnostics.onItemContainerChanged(client, event));
         if (!running || !config.enabled() || !RewardTimingEvents.isDoomDuringContainer(event.getContainerId())
             || event.getItemContainer() == null) return;
         Instant now = Instant.now();
@@ -459,43 +439,8 @@ public class SoloArmyBingoPlugin extends Plugin
     @Subscribe
     public void onActorDeath(ActorDeath event)
     {
-        diagnostic(() -> rewardDiagnostics.onActorDeath(client, event));
         if (running && config.enabled() && event.getActor() != null && event.getActor() == client.getLocalPlayer())
             rewardTiming.doomDeath();
-    }
-
-    // Temporary, read-only local diagnostics. No HTTP, chat output or scoring.
-    // Diagnostic failure must never interfere with the existing loot handler.
-    private void diagnostic(Runnable action)
-    {
-        if (running && config.rewardDiagnostics() && RewardDiagnostics.debugEnabled())
-        {
-            RewardDiagnostics.safely(action);
-        }
-    }
-
-    @Subscribe
-    public void onWidgetLoaded(WidgetLoaded event)
-    {
-        diagnostic(() -> rewardDiagnostics.onWidgetLoaded(client, event));
-    }
-
-    @Subscribe
-    public void onScriptPreFired(ScriptPreFired event)
-    {
-        diagnostic(() -> rewardDiagnostics.onScriptPreFired(client, event));
-    }
-
-    @Subscribe
-    public void onMenuOptionClicked(MenuOptionClicked event)
-    {
-        diagnostic(() -> rewardDiagnostics.onMenuOptionClicked(client, event));
-    }
-
-    @Subscribe
-    public void onNpcDespawned(NpcDespawned event)
-    {
-        diagnostic(() -> rewardDiagnostics.onNpcDespawned(client, event));
     }
 
     private void refreshWhenPlayerReady()
