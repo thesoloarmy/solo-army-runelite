@@ -6,6 +6,7 @@ import com.google.gson.JsonObject;
 import java.awt.AlphaComposite;
 import java.awt.BasicStroke;
 import java.awt.BorderLayout;
+import java.awt.CardLayout;
 import java.awt.Color;
 import java.awt.Dimension;
 import java.awt.FlowLayout;
@@ -52,6 +53,7 @@ import javax.swing.Timer;
 import javax.swing.JProgressBar;
 import javax.swing.Box;
 import net.runelite.client.game.ItemManager;
+import net.runelite.client.game.SkillIconManager;
 import net.runelite.client.ui.PluginPanel;
 
 /** Read-only, server-authoritative Bingo snapshot. All Swing mutations occur on the EDT. */
@@ -62,6 +64,7 @@ public class SoloArmyBingoPanel extends PluginPanel
     private static final int TILE_DETAILS_HEIGHT = 265;
     private static final int BOARD_WIDTH = 215;
     private static final int RULES_TAB_INDEX = 4;
+    private static final String SKILLING_BOARD = "Skilling";
     private static final String RULES_UNAVAILABLE = "Bingo rules are unavailable. Refresh from website to sync.";
     private final ItemManager itemManager;
     private final Consumer<String> bountyNotifier;
@@ -75,7 +78,7 @@ public class SoloArmyBingoPanel extends PluginPanel
     private final JLabel status = new JLabel("Waiting for Bingo state...");
     private final JLabel personalPoints = new JLabel("", JLabel.RIGHT);
     private final JLabel eventTimer = new JLabel("");
-    private final JComboBox<String> sections = new JComboBox<>();
+    private final JComboBox<SectionChoice> sections = new JComboBox<>();
     private final JPanel boardGrid = new JPanel();
     private final JPanel details = new JPanel();
     private final JPanel eligibleItems = new JPanel();
@@ -90,6 +93,13 @@ public class SoloArmyBingoPanel extends PluginPanel
     private final JPanel standingsList = new SidebarList();
     private final JTabbedPane tabs = new JTabbedPane();
     private final JButton[] navigationButtons = new JButton[5];
+    private final SkillingPanel skillingPanel;
+    private final JScrollPane skillingScroll;
+    private final CardLayout boardViewLayout = new CardLayout();
+    private final JPanel boardView = new JPanel(boardViewLayout);
+    private JsonArray skillChallenges = new JsonArray();
+    private boolean skillingAvailable;
+    private boolean skillingSelected;
     private final JTextArea rulesArea = textArea();
     private final JScrollPane boardScroll;
     private final JLabel detailHeading = new JLabel("Select a tile");
@@ -121,11 +131,14 @@ public class SoloArmyBingoPanel extends PluginPanel
     private Integer competitionId;
     private final Timer timer;
 
-    public SoloArmyBingoPanel(Runnable refreshAction, ItemManager itemManager, Consumer<String> bountyNotifier)
+    public SoloArmyBingoPanel(Runnable refreshAction, ItemManager itemManager, Consumer<String> bountyNotifier,
+        SkillIconManager skillIconManager)
     {
         super(false);
         this.itemManager = itemManager;
         this.bountyNotifier = bountyNotifier;
+        skillingPanel = new SkillingPanel(skillIconManager);
+        skillingScroll = new JScrollPane(skillingPanel);
         setLayout(new BorderLayout(0, 5));
         JPanel top = new JPanel(new GridLayout(0, 1, 0, 3));
         for (JLabel label : new JLabel[] {heading, eventTimer})
@@ -245,7 +258,12 @@ public class SoloArmyBingoPanel extends PluginPanel
         boardScroll.setVerticalScrollBarPolicy(JScrollPane.VERTICAL_SCROLLBAR_ALWAYS);
         boardScroll.getVerticalScrollBar().setUnitIncrement(16);
         boardScroll.getViewport().addComponentListener(boardViewportResizeListener);
-        board.add(boardScroll, BorderLayout.CENTER);
+        skillingScroll.setBorder(BorderFactory.createEmptyBorder());
+        skillingScroll.setHorizontalScrollBarPolicy(JScrollPane.HORIZONTAL_SCROLLBAR_NEVER);
+        skillingScroll.getVerticalScrollBar().setUnitIncrement(16);
+        boardView.add(boardScroll, "board");
+        boardView.add(skillingScroll, "skilling");
+        board.add(boardView, BorderLayout.CENTER);
         tabs.addTab("Board", board);
         tabs.addTab("Bounties", new JScrollPane(bountyList));
         JScrollPane standingsScroll = new JScrollPane(standingsList);
@@ -298,7 +316,11 @@ public class SoloArmyBingoPanel extends PluginPanel
                     Component view = tabs.getSelectedComponent();
                     if (view == rulesScroll) return;
                     if (view instanceof JScrollPane) ((JScrollPane) view).getVerticalScrollBar().setValue(0);
-                    else if (view == board) boardScroll.getVerticalScrollBar().setValue(0);
+                    else if (view == board)
+                    {
+                        if (skillingSelected) skillingPanel.collapseAll();
+                        (skillingSelected ? skillingScroll : boardScroll).getVerticalScrollBar().setValue(0);
+                    }
                 });
             }
         });
@@ -308,6 +330,19 @@ public class SoloArmyBingoPanel extends PluginPanel
             // actual board change should reset the current tile/page/scroll.
             if (refreshingSections) return;
             int index = sections.getSelectedIndex();
+            boolean wasSkilling = skillingSelected;
+            skillingSelected = skillingAvailable && index == boards.size();
+            showBoardView();
+            if (skillingSelected)
+            {
+                if (iconRefreshTimer != null) iconRefreshTimer.stop();
+                if (!wasSkilling)
+                {
+                    skillingPanel.collapseAll();
+                    skillingScroll.getVerticalScrollBar().setValue(0);
+                }
+                return;
+            }
             if (index >= 0 && index < boards.size())
             {
                 int id = integer(boards.get(index).getAsJsonObject(), "id", -1);
@@ -320,6 +355,11 @@ public class SoloArmyBingoPanel extends PluginPanel
                 selectedSectionId = id;
             }
             showSection();
+            if (wasSkilling && index >= 0 && index < boards.size())
+            {
+                JsonObject tile = findSelectedTile(boards.get(index).getAsJsonObject(), selectedTileId);
+                if (tile != null) showTile(tile);
+            }
         });
         previous.addActionListener(e -> { firstColumn = Math.max(0, firstColumn - VIEW_COLS); showSection(); });
         next.addActionListener(e -> { firstColumn += VIEW_COLS; showSection(); });
@@ -349,6 +389,10 @@ public class SoloArmyBingoPanel extends PluginPanel
             receivedAt = null;
             boards = new JsonArray();
             bounties = new JsonArray();
+            skillChallenges = new JsonArray();
+            skillingSelected = false;
+            updateSkilling(Instant.now(), true);
+            showBoardView();
             tileNames.clear();
             sections.removeAllItems();
             boardGrid.removeAll();
@@ -399,6 +443,10 @@ public class SoloArmyBingoPanel extends PluginPanel
             receivedAt = null;
             boards = new JsonArray();
             bounties = new JsonArray();
+            skillChallenges = new JsonArray();
+            skillingSelected = false;
+            updateSkilling(Instant.now(), true);
+            showBoardView();
             tileNames.clear();
             sections.removeAllItems();
             boardGrid.removeAll();
@@ -430,6 +478,8 @@ public class SoloArmyBingoPanel extends PluginPanel
             selectedSectionId = -1;
             clearTileSelection();
             firstColumn = 0;
+            skillingSelected = false;
+            skillingScroll.getVerticalScrollBar().setValue(0);
         }
         competitionId = newCompetitionId;
         JsonObject team = object(state, "my_team");
@@ -444,6 +494,8 @@ public class SoloArmyBingoPanel extends PluginPanel
         receivedAt = Instant.now();
         boards = array(state, "sections");
         bounties = array(state, "bounties");
+        skillChallenges = array(state, "skill_challenges");
+        updateSkilling(serverTime == null ? receivedAt : serverTime, true);
         tileNames.clear();
         tileById.clear();
         itemNames.clear();
@@ -473,28 +525,15 @@ public class SoloArmyBingoPanel extends PluginPanel
             firstColumn = 0;
             clearTileSelection();
         }
-        refreshingSections = true;
-        try
-        {
-            sections.removeAllItems();
-            for (JsonElement board : boards)
-            {
-                sections.addItem(string(board.getAsJsonObject(), "name"));
-            }
-            sections.setSelectedIndex(selectedIndex);
-            selectedSectionId = nextId;
-        }
-        finally
-        {
-            refreshingSections = false;
-        }
+        selectedSectionId = nextId;
+        rebuildSectionChoices(selectedIndex);
 
         // A selected tile must still belong to the currently visible board.
         // Never restore data for a board/tile which the server has removed.
         JsonObject selectedTile = findSelectedTile(selectedBoard, selectedTileId);
         if (selectedTile == null && selectedTileId >= 0) clearTileSelection();
         showSection();
-        if (selectedTile != null) showTile(selectedTile);
+        if (selectedTile != null && !skillingSelected) showTile(selectedTile);
         restoreBoardScroll(sameBoard ? oldBoardScroll : 0,
             selectedTile != null ? oldItemsScroll : 0);
         showStandings(array(state, "teams"));
@@ -565,11 +604,13 @@ public class SoloArmyBingoPanel extends PluginPanel
     private void showSection()
     {
         if (iconRefreshTimer != null) iconRefreshTimer.stop();
+        if (skillingSelected) return;
         Map<JButton, Integer> visibleItemIcons = new HashMap<>();
         boardGrid.removeAll();
         int index = sections.getSelectedIndex();
         if (index < 0 || index >= boards.size())
         {
+            pager.setVisible(false);
             boardGrid.revalidate();
             boardGrid.repaint();
             return;
@@ -1053,6 +1094,77 @@ public class SoloArmyBingoPanel extends PluginPanel
         dropsList.repaint();
     }
 
+    private void showBoardView()
+    {
+        boardViewLayout.show(boardView, skillingSelected ? "skilling" : "board");
+        if (skillingSelected) pager.setVisible(false);
+    }
+
+    private static final class SectionChoice
+    {
+        private final String name;
+        private SectionChoice(String name) { this.name = name; }
+        @Override public String toString() { return name; }
+    }
+
+    private void rebuildSectionChoices(int boardIndex)
+    {
+        // The extra option is addressed by index, not its name: a real
+        // board may also happen to be named Skilling.
+        skillingSelected = skillingAvailable && (skillingSelected || boards.size() == 0);
+        refreshingSections = true;
+        try
+        {
+            sections.removeAllItems();
+            for (JsonElement board : boards)
+                sections.addItem(new SectionChoice(string(board.getAsJsonObject(), "name")));
+            if (skillingAvailable) sections.addItem(new SectionChoice(SKILLING_BOARD));
+            sections.setSelectedIndex(skillingSelected ? boards.size() : boardIndex);
+        }
+        finally
+        {
+            refreshingSections = false;
+        }
+        showBoardView();
+    }
+
+    private void updateSkilling(Instant now, boolean rebuilding)
+    {
+        JsonArray visible = SkillingPanel.activeChallenges(skillChallenges, now);
+        boolean available = visible.size() > 0;
+        boolean availabilityChanged = available != skillingAvailable;
+        int scroll = skillingScroll.getVerticalScrollBar().getValue();
+        boolean changed = skillingPanel.setChallenges(visible);
+        skillingAvailable = available;
+        if (!available) skillingSelected = false;
+        if (availabilityChanged && !rebuilding)
+        {
+            int index = preferredBoardIndex(boards, selectedSectionId);
+            rebuildSectionChoices(index);
+            if (!skillingSelected)
+            {
+                showSection();
+                JsonObject board = index < 0 ? null : boards.get(index).getAsJsonObject();
+                JsonObject tile = findSelectedTile(board, selectedTileId);
+                if (tile != null) showTile(tile);
+            }
+        }
+        if (!available)
+        {
+            skillingScroll.getVerticalScrollBar().setValue(0);
+        }
+        else if (changed && skillingSelected)
+        {
+            SwingUtilities.invokeLater(() -> {
+                if (!disposed && skillingSelected && skillingPanel.matchesChallenges(visible))
+                {
+                    skillingScroll.validate();
+                    skillingScroll.getVerticalScrollBar().setValue(scroll);
+                }
+            });
+        }
+    }
+
     private void updateTimers()
     {
         Instant now = serverTime != null && receivedAt != null ? serverTime.plus(Duration.between(receivedAt, Instant.now())) : Instant.now();
@@ -1061,6 +1173,7 @@ public class SoloArmyBingoPanel extends PluginPanel
         {
             status.setText("Stale data · last synced " + DateTimeFormatter.ofPattern("HH:mm").withZone(ZoneId.systemDefault()).format(receivedAt));
         }
+        updateSkilling(now, false);
         Instant end = parseTime(string(competition, "end_at"));
         Instant startEvent = parseTime(string(competition, "start_at"));
         eventTimer.setText(startEvent != null && startEvent.isAfter(now)
